@@ -71,6 +71,7 @@ export type Database = {
     }
     Functions: {
       is_staff_manager: { Args: { _auth_user_id: string }; Returns: boolean }
+      is_staff_member: { Args: { _auth_user_id: string }; Returns: boolean }
     }
     Enums: {
       [_ in never]: never
