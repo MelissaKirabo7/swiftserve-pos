@@ -522,19 +522,20 @@ export function PosProvider({ children }: { children: ReactNode }) {
   );
 
   const loadUsers = useCallback(async () => {
-    const { data } = await supabase.from("app_users").select("id, name, role, auth_user_id");
-    if (data) {
+    try {
+      const staff = await listStaff();
       setUsers(
-        data.map((u) => ({
+        staff.map((u) => ({
           id: u.id,
           name: u.name,
-          role: u.role as Role,
+          role: u.role,
           passcode: "",
         })),
       );
-      return data;
+      return staff;
+    } catch {
+      return [];
     }
-    return [];
   }, []);
 
   const resolveCurrent = useCallback(async () => {
@@ -1101,12 +1102,12 @@ export function PosProvider({ children }: { children: ReactNode }) {
         role: input.role,
         passcode: input.passcode,
       },
-    }).then(() => supabase.from("app_users").select("id").then(() => undefined));
-  }, []);
+    }).then(() => loadUsers());
+  }, [loadUsers]);
 
   const deleteUser = useCallback((userId: string) => {
-    void removeStaff({ data: { id: userId } });
-  }, []);
+    void removeStaff({ data: { id: userId } }).then(() => loadUsers());
+  }, [loadUsers]);
 
   // Automated daily snapshots: summaries survive even if raw transactions are purged.
   useEffect(() => {
