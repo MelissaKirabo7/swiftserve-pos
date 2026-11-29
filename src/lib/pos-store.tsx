@@ -8,9 +8,11 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
 import { SEED_PRODUCTS, SETTINGS, type Product } from "@/data/catalog";
 import { SEED_SALES } from "@/data/seed-sales";
+import { mergeLocalIntoRemote } from "@/lib/sync-merge";
 import {
   listStaff,
   provisionStaff,
@@ -136,6 +138,7 @@ type State = {
 };
 
 const LEGACY_KEY = "aquila-pos-v1";
+const MIGRATED_KEY = "aquila-pos-migrated-v1";
 const STATE_ID = "main";
 
 function uid(prefix: string) {
@@ -455,16 +458,21 @@ export function PosProvider({ children }: { children: ReactNode }) {
   const [syncing, setSyncing] = useState(false);
   const [online, setOnline] = useState(true);
 
+  const serverStateRef = useRef(state);
   const stateRef = useRef(state);
   stateRef.current = state;
   const versionRef = useRef<number>(0);
+  const pendingWritesRef = useRef<number>(0);
   const queueRef = useRef<Promise<void>>(Promise.resolve());
   const loadedRef = useRef(false);
 
-  const adopt = useCallback((raw: unknown, version: number) => {
+  const adopt = useCallback((raw: unknown, version: number, force = false) => {
     const next = normalize(raw);
     if (!next) return;
+    if (!force && pendingWritesRef.current > 0) return;
+    if (!force && version <= versionRef.current) return;
     versionRef.current = version;
+    serverStateRef.current = next;
     stateRef.current = next;
     setState(next);
   }, []);
@@ -473,16 +481,37 @@ export function PosProvider({ children }: { children: ReactNode }) {
   const apply = useCallback(
     (mutator: (prev: State) => State) => {
       const optimistic = mutator(stateRef.current);
+      if (optimistic === stateRef.current) return;
       stateRef.current = optimistic;
       setState(optimistic);
-      if (!loadedRef.current) return;
 
+      pendingWritesRef.current += 1;
       setSyncing(true);
       queueRef.current = queueRef.current
         .then(async () => {
-          for (let attempt = 0; attempt < 4; attempt += 1) {
-            const base = stateRef.current;
-            const next = attempt === 0 ? base : mutator(base);
+          const { data: session } = await supabase.auth.getSession();
+          if (!session.session) return;
+
+          if (!loadedRef.current) {
+            const { data: initial } = await supabase
+              .from("pos_state")
+              .select("data, version")
+              .eq("id", STATE_ID)
+              .maybeSingle();
+            const remote = normalize(initial?.data);
+            if (remote && initial) {
+              versionRef.current = initial.version;
+              serverStateRef.current = remote;
+              loadedRef.current = true;
+            }
+          }
+
+          for (let attempt = 0; attempt < 6; attempt += 1) {
+            const next = mutator(serverStateRef.current);
+            if (next === serverStateRef.current) {
+              setOnline(true);
+              return;
+            }
             const { data, error } = await supabase
               .from("pos_state")
               .update({
@@ -494,14 +523,32 @@ export function PosProvider({ children }: { children: ReactNode }) {
               .select("data, version");
 
             if (!error && data && data.length > 0) {
-              versionRef.current = data[0]!.version;
-              stateRef.current = next;
-              setState(next);
+              const savedVersion = data[0]!.version;
+              const savedState = normalize(data[0]!.data) ?? next;
+              versionRef.current = savedVersion;
+              serverStateRef.current = savedState;
+              if (pendingWritesRef.current <= 1) {
+                stateRef.current = savedState;
+                setState(savedState);
+              }
               setOnline(true);
               return;
             }
             if (error) {
               setOnline(false);
+              toast.error("Could not save to cloud — please check your connection.");
+              const fresh = await supabase
+                .from("pos_state")
+                .select("data, version")
+                .eq("id", STATE_ID)
+                .maybeSingle();
+              const freshState = normalize(fresh.data?.data);
+              if (freshState && fresh.data) {
+                versionRef.current = fresh.data.version;
+                serverStateRef.current = freshState;
+                stateRef.current = freshState;
+                setState(freshState);
+              }
               return;
             }
             // Another device wrote first: take their state, then replay this change.
@@ -510,13 +557,38 @@ export function PosProvider({ children }: { children: ReactNode }) {
               .select("data, version")
               .eq("id", STATE_ID)
               .maybeSingle();
-            if (!fresh.data) return;
+            if (!fresh.data) {
+              setOnline(false);
+              return;
+            }
             versionRef.current = fresh.data.version;
-            stateRef.current = normalize(fresh.data.data) ?? stateRef.current;
+            const freshState = normalize(fresh.data.data);
+            if (freshState) serverStateRef.current = freshState;
+          }
+
+          setOnline(false);
+          toast.error("Sync conflict — refreshed latest shop data.");
+          const latest = await supabase
+            .from("pos_state")
+            .select("data, version")
+            .eq("id", STATE_ID)
+            .maybeSingle();
+          const latestState = normalize(latest.data?.data);
+          if (latestState && latest.data) {
+            versionRef.current = latest.data.version;
+            serverStateRef.current = latestState;
+            stateRef.current = latestState;
+            setState(latestState);
           }
         })
-        .catch(() => setOnline(false))
-        .finally(() => setSyncing(false));
+        .catch(() => {
+          setOnline(false);
+          toast.error("Offline — change could not be synced to the cloud.");
+        })
+        .finally(() => {
+          pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
+          if (pendingWritesRef.current === 0) setSyncing(false);
+        });
     },
     [],
   );
@@ -560,45 +632,116 @@ export function PosProvider({ children }: { children: ReactNode }) {
   const loadRemote = useCallback(async () => {
     const { data: session } = await supabase.auth.getSession();
     if (!session.session) return;
-      try {
-        const { data } = await supabase
-          .from("pos_state")
-          .select("data, version")
-          .eq("id", STATE_ID)
-          .maybeSingle();
-        const remote = normalize(data?.data);
-        if (remote) {
-          adopt(remote, data?.version ?? 0);
-        } else {
-          // First run: take whatever this device already had as the starting point.
-          let local: State | null = null;
-          try {
-            const raw = window.localStorage.getItem(LEGACY_KEY);
-            if (raw) local = normalize(JSON.parse(raw));
-          } catch {
-            /* ignore corrupted storage */
-          }
-          const seeded = local ?? buildSeed();
-          versionRef.current = data?.version ?? 0;
-          stateRef.current = seeded;
-          setState(seeded);
-          loadedRef.current = true;
-          await supabase
-            .from("pos_state")
-            .update({ data: seeded as never })
-            .eq("id", STATE_ID)
-            .eq("version", versionRef.current);
-          const after = await supabase
-            .from("pos_state")
-            .select("version")
-            .eq("id", STATE_ID)
-            .maybeSingle();
-          if (after.data) versionRef.current = after.data.version;
-        }
-        loadedRef.current = true;
-      } catch {
+    try {
+      const { data, error } = await supabase
+        .from("pos_state")
+        .select("data, version")
+        .eq("id", STATE_ID)
+        .maybeSingle();
+      if (error) {
         setOnline(false);
+        return;
       }
+      const remote = normalize(data?.data);
+      const remoteVersion = data?.version ?? 0;
+
+      // One-time safety check: merge any legacy localStorage records into the cloud without duplicates.
+      let localLegacy: State | null = null;
+      if (typeof window !== "undefined") {
+        try {
+          const alreadyMigrated = window.localStorage.getItem(MIGRATED_KEY) === "1";
+          const raw = !alreadyMigrated ? window.localStorage.getItem(LEGACY_KEY) : null;
+          if (raw) localLegacy = normalize(JSON.parse(raw));
+        } catch {
+          /* ignore corrupted storage */
+        }
+      }
+
+      if (remote) {
+        adopt(remote, remoteVersion, true);
+        loadedRef.current = true;
+        setOnline(true);
+        if (localLegacy) {
+          const { merged, addedCount } = mergeLocalIntoRemote(remote, localLegacy);
+          if (addedCount > 0) {
+            const { data: pushed } = await supabase
+              .from("pos_state")
+              .update({ data: merged as never, updated_by: currentUserIdRef.current })
+              .eq("id", STATE_ID)
+              .eq("version", remoteVersion)
+              .select("data, version");
+            if (pushed && pushed.length > 0) {
+              adopt(pushed[0]!.data, pushed[0]!.version, true);
+              try {
+                window.localStorage.removeItem(LEGACY_KEY);
+                window.localStorage.setItem(MIGRATED_KEY, "1");
+              } catch {
+                /* ignore */
+              }
+              toast.success(`Synced ${addedCount} saved local record(s) to the cloud.`);
+            }
+          } else {
+            try {
+              window.localStorage.removeItem(LEGACY_KEY);
+              window.localStorage.setItem(MIGRATED_KEY, "1");
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      } else {
+        const seeded = localLegacy ?? buildSeed();
+        versionRef.current = remoteVersion;
+        serverStateRef.current = seeded;
+        stateRef.current = seeded;
+        setState(seeded);
+        loadedRef.current = true;
+        const { data: pushed } = await supabase
+          .from("pos_state")
+          .update({ data: seeded as never, updated_by: currentUserIdRef.current })
+          .eq("id", STATE_ID)
+          .eq("version", remoteVersion)
+          .select("data, version");
+        if (pushed && pushed.length > 0) {
+          adopt(pushed[0]!.data, pushed[0]!.version, true);
+          try {
+            window.localStorage.removeItem(LEGACY_KEY);
+            window.localStorage.setItem(MIGRATED_KEY, "1");
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    } catch {
+      setOnline(false);
+    }
+  }, [adopt]);
+
+  const refreshRemoteIfStale = useCallback(async () => {
+    if (pendingWritesRef.current > 0) return;
+    const { data: session } = await supabase.auth.getSession();
+    if (!session.session) return;
+    try {
+      const { data: head, error: headError } = await supabase
+        .from("pos_state")
+        .select("version")
+        .eq("id", STATE_ID)
+        .maybeSingle();
+      if (headError || !head) return;
+      setOnline(true);
+      if (head.version === versionRef.current && loadedRef.current) return;
+      const { data } = await supabase
+        .from("pos_state")
+        .select("data, version")
+        .eq("id", STATE_ID)
+        .maybeSingle();
+      if (data) {
+        loadedRef.current = true;
+        adopt(data.data, data.version);
+      }
+    } catch {
+      setOnline(false);
+    }
   }, [adopt]);
 
   // Initial load: staff list, session, shared shop state (bootstrapped once).
@@ -628,28 +771,69 @@ export function PosProvider({ children }: { children: ReactNode }) {
     };
   }, [loadRemote, resolveCurrent]);
 
-  // Live updates from every other device / session.
+  // Live updates from every other device / session (active only while signed in).
   useEffect(() => {
-    const channel = supabase
-      .channel("pos-state")
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "pos_state" },
-        (payload) => {
-          const row = payload.new as { data?: unknown; version?: number } | null;
-          if (!row || typeof row.version !== "number") return;
-          if (row.version === versionRef.current) return;
-          adopt(row.data, row.version);
-        },
-      )
-      .on("postgres_changes", { event: "*", schema: "public", table: "app_users" }, () => {
-        void loadUsers();
-      })
-      .subscribe();
-    return () => {
-      void supabase.removeChannel(channel);
+    if (!currentUserId) return;
+    let active = true;
+    let subscribedOnce = false;
+    let channel: ReturnType<typeof supabase.channel> | null = null;
+
+    (async () => {
+      const { data: session } = await supabase.auth.getSession();
+      const token = session.session?.access_token;
+      if (!active || !token) return;
+      await supabase.realtime.setAuth(token);
+      if (!active) return;
+
+      const channelName = `pos-state-${currentUserId}-${Math.random().toString(36).slice(2, 8)}`;
+      channel = supabase
+        .channel(channelName)
+        .on(
+          "postgres_changes",
+          { event: "UPDATE", schema: "public", table: "pos_state", filter: `id=eq.${STATE_ID}` },
+          (payload) => {
+            const row = payload.new as { data?: unknown; version?: number } | null;
+            if (!row || typeof row.version !== "number") return;
+            if (row.version <= versionRef.current) return;
+            adopt(row.data, row.version);
+          },
+        )
+        .on("postgres_changes", { event: "*", schema: "public", table: "app_users" }, () => {
+          void loadUsers();
+        })
+        .subscribe((status) => {
+          if (status === "SUBSCRIBED") {
+            setOnline(true);
+            if (subscribedOnce) void refreshRemoteIfStale();
+            subscribedOnce = true;
+          } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+            void refreshRemoteIfStale();
+          }
+        });
+    })();
+
+    const onWake = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void refreshRemoteIfStale();
     };
-  }, [adopt, loadUsers]);
+    window.addEventListener("focus", onWake);
+    window.addEventListener("online", onWake);
+    document.addEventListener("visibilitychange", onWake);
+
+    const poll = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void refreshRemoteIfStale();
+    }, 15_000);
+
+    return () => {
+      active = false;
+      window.removeEventListener("focus", onWake);
+      window.removeEventListener("online", onWake);
+      document.removeEventListener("visibilitychange", onWake);
+      window.clearInterval(poll);
+      if (channel) void supabase.removeChannel(channel);
+    };
+  }, [currentUserId, adopt, loadUsers, refreshRemoteIfStale]);
 
   useEffect(() => {
     const { data } = supabase.auth.onAuthStateChange((event) => {
@@ -1082,6 +1266,8 @@ export function PosProvider({ children }: { children: ReactNode }) {
 
   const signOut = useCallback(() => {
     setCurrentUserId(null);
+    loadedRef.current = false;
+    versionRef.current = 0;
     void supabase.auth.signOut();
   }, []);
 
@@ -1111,7 +1297,7 @@ export function PosProvider({ children }: { children: ReactNode }) {
 
   // Automated daily snapshots: summaries survive even if raw transactions are purged.
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || !currentUserId) return;
     apply((prev) => {
       const cutoff = new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10);
       const live = prev.orders.filter(
@@ -1142,7 +1328,7 @@ export function PosProvider({ children }: { children: ReactNode }) {
       return { ...prev, archives: [...snaps, ...prev.archives].slice(0, 400) };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ready]);
+  }, [ready, currentUserId]);
 
   const repAvailable = useCallback<StoreValue["repAvailable"]>(
     (rep, productId) =>
